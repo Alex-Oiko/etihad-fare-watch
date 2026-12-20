@@ -1,0 +1,11 @@
+.env
+.venv/
+profile/
+logs/
+debug/
+__pycache__/
+*.plist.bak
+start.sh
+stop.sh
+status.sh
+*.plist

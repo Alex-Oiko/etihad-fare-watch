@@ -1,0 +1,73 @@
+name: Etihad fare watch
+
+on:
+  schedule:
+    - cron: "17 */2 * * *"   # every 2 hours (GitHub may start it a few minutes late)
+  workflow_dispatch: {}       # "Run workflow" button for a manual check
+
+permissions:
+  contents: read
+  actions: write              # lets the job switch itself off once a fare is found
+
+concurrency:
+  group: fare-watch
+  cancel-in-progress: false
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - run: pip install -r requirements.txt
+
+      - name: Install virtual display
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq xvfb
+
+      # Keep the Chrome profile (cookies) and the price history between runs,
+      # so each check looks like a returning visitor.
+      - uses: actions/cache@v4
+        with:
+          path: |
+            profile
+            logs
+          key: watch-state-${{ github.run_id }}
+          restore-keys: watch-state-
+
+      - name: Check fares
+        id: check
+        env:
+          NTFY_TOPIC: ${{ secrets.NTFY_TOPIC }}
+        run: |
+          rm -rf profile/Default/Cache profile/Default/"Code Cache" profile/Default/GPUCache
+          rm -f logs/FOUND.json
+          xvfb-run -a -s "-screen 0 1366x900x24" python watcher.py --once
+          if [ -f logs/FOUND.json ]; then echo "found=true" >> "$GITHUB_OUTPUT"; fi
+
+      - name: Show latest prices
+        if: always()
+        run: |
+          [ -f logs/prices.csv ] || exit 0
+          last=$(tail -n 1 logs/prices.csv | cut -d, -f1)
+          echo "### Cheapest fares at $last" >> "$GITHUB_STEP_SUMMARY"
+          grep "^$last," logs/prices.csv | sort -t, -k5 -n | head -n 10 \
+            | awk -F, '{printf "- £%s: out %s, back %s (%s nights)\n",$5,$2,$3,$4}' >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Stop watching once a fare is found
+        if: steps.check.outputs.found == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh workflow disable fare-watch.yml --repo "$GITHUB_REPOSITORY"
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: logs-${{ github.run_id }}
+          path: logs/
+          retention-days: 7
