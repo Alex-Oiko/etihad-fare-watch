@@ -59,6 +59,7 @@ LOGS = ROOT / "logs"
 PRICES_CSV = LOGS / "prices.csv"
 FOUND_FILE = LOGS / "FOUND.json"
 CHROME_LOG = LOGS / "chrome.log"
+BLOCKED_FILE = LOGS / "blocked-response.txt"
 
 TRIP_LENGTHS = range(
     max(1, (RETURN_FROM - DEPART_TO).days), (RETURN_TO - DEPART_FROM).days + 1
@@ -231,6 +232,19 @@ async def save_screenshot(page, attempt):
         log.warning("could not save a screenshot: %s", exc)
 
 
+async def save_blocked_response(resp):
+    """Keep what Etihad sent with a 403 (no cookies), to show who refused the request."""
+    try:
+        headers = resp.headers
+        body = await asyncio.wait_for(resp.text(), 10)
+        lines = [f"{resp.request.method} {resp.url}", f"status: {resp.status}"]
+        lines += [f"{h}: {headers[h]}" for h in ("server", "content-type", "retry-after") if h in headers]
+        BLOCKED_FILE.write_text("\n".join(lines) + "\n\n" + body[:20000])
+        log.info("403 response: server %s, body %r", headers.get("server", "?"), body[:500])
+    except Exception as exc:
+        log.warning("could not save the 403 response: %s", exc)
+
+
 async def run_check():
     """Return (rows, problem).
 
@@ -240,6 +254,7 @@ async def run_check():
     """
     for old in LOGS.glob("failure-*.png"):
         old.unlink()
+    BLOCKED_FILE.unlink(missing_ok=True)
     captured, problem = {}, None
     for attempt in (1, 2):
         try:
@@ -280,6 +295,9 @@ async def read_calendar(captured, attempt):
         if "fetch-prices" not in resp.url or resp.request.method != "POST":
             return
         statuses.append(resp.status)
+        if resp.status == 403:
+            await save_blocked_response(resp)
+            return
         try:
             req = json.loads(resp.request.post_data or "{}")
             if (req.get("originAirportCode"), req.get("destinationAirportCode"),
@@ -302,6 +320,7 @@ async def read_calendar(captured, attempt):
         try:
             resp = await page.goto(SITE, wait_until="domcontentloaded", timeout=60000)
             if resp and resp.status == 403:
+                await save_blocked_response(resp)
                 raise Blocked("homepage returned 403")
             await pause(4, 7)
             await check_not_blocked(page)

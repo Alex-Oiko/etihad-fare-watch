@@ -84,7 +84,8 @@ row** it sends one normal-priority push, so it never fails silently.
 
 If the calendar fails partway, the watcher reloads and tries once more (never after a
 block). Prices already read are still logged and can trigger an alert, but the run stays
-red. `logs/failure-*.png` and `logs/chrome.log` in the run's artifact show what happened.
+red. `logs/failure-*.png` and `logs/chrome.log` in the run's artifact show what happened;
+`logs/blocked-response.txt` holds what Etihad sent with a 403.
 Logs are cached after every run; the Chrome profile only after a good one.
 
 ## Files
