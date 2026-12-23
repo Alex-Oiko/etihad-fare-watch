@@ -40,6 +40,14 @@ jobs:
           key: watch-state-${{ github.run_id }}
           restore-keys: watch-state-
 
+      # The cache above is only saved after a good run, so a broken profile is never kept.
+      # Logs and failure counts are saved after every run, so repeated failures add up.
+      - uses: actions/cache/restore@v4
+        with:
+          path: logs
+          key: watch-logs-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: watch-logs-
+
       - name: Check fares
         id: check
         env:
@@ -58,6 +66,12 @@ jobs:
           echo "### Cheapest fares at $last" >> "$GITHUB_STEP_SUMMARY"
           grep "^$last," logs/prices.csv | sort -t, -k5 -n | head -n 10 \
             | awk -F, '{printf "- £%s: out %s, back %s (%s nights)\n",$5,$2,$3,$4}' >> "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/cache/save@v4
+        if: always()
+        with:
+          path: logs
+          key: watch-logs-${{ github.run_id }}-${{ github.run_attempt }}
 
       - name: Stop watching once a fare is found
         if: steps.check.outputs.found == 'true'

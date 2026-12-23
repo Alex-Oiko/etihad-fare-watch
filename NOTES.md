@@ -82,6 +82,11 @@ A failed or blocked check therefore shows as a red run. Blocked and failed count
 carry between runs in `logs/state.json`. After **4 blocks** or **5 failures in a
 row** it sends one normal-priority push, so it never fails silently.
 
+If the calendar fails partway, the watcher reloads and tries once more (never after a
+block). Prices already read are still logged and can trigger an alert, but the run stays
+red. `logs/failure-*.png` and `logs/chrome.log` in the run's artifact show what happened.
+Logs are cached after every run; the Chrome profile only after a good one.
+
 ## Files
 
 | File | What it is |

@@ -24,6 +24,7 @@ import json
 import logging
 import os
 import shutil
+import signal
 import logging.handlers
 import random
 import re
@@ -57,6 +58,7 @@ PROFILE = ROOT / "profile"
 LOGS = ROOT / "logs"
 PRICES_CSV = LOGS / "prices.csv"
 FOUND_FILE = LOGS / "FOUND.json"
+CHROME_LOG = LOGS / "chrome.log"
 
 TRIP_LENGTHS = range(
     max(1, (RETURN_FROM - DEPART_TO).days), (RETURN_TO - DEPART_FROM).days + 1
@@ -67,6 +69,10 @@ log = logging.getLogger("watcher")
 
 class Blocked(Exception):
     """Etihad's bot protection answered with its 'Invalid Request' page."""
+
+
+class ChromeStartError(RuntimeError):
+    """Chrome never opened its DevTools port."""
 
 
 # ---------------------------------------------------------------- helpers
@@ -131,15 +137,31 @@ def ensure_chrome():
         # Linux (GitHub Actions): a normal, non-headless Chrome on the xvfb display.
         chrome = os.environ.get("CHROME_PATH") or shutil.which("google-chrome") or shutil.which("google-chrome-stable")
         if not chrome:
-            raise RuntimeError("Google Chrome not found")
+            raise ChromeStartError("Google Chrome not found")
         cmd = [chrome, "--no-sandbox", *flags]
-    subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
-    for _ in range(30):
-        time.sleep(1)
-        if chrome_is_up():
-            time.sleep(2)
-            return
-    raise RuntimeError("Chrome did not open its DevTools port")
+    # On a Mac a second launch could collide with a slow first one, so only retry on Linux.
+    attempts = 1 if sys.platform == "darwin" else 2
+    for attempt in range(1, attempts + 1):
+        if sys.platform != "darwin":
+            # The profile is restored from another runner, whose lock files can stop Chrome starting.
+            for lock in PROFILE.glob("Singleton*"):
+                lock.unlink(missing_ok=True)
+        with CHROME_LOG.open("w" if attempt == 1 else "a") as out:
+            proc = subprocess.Popen(cmd, stdout=out, stderr=subprocess.STDOUT, start_new_session=True)
+        for _ in range(30):
+            time.sleep(1)
+            if chrome_is_up():
+                time.sleep(2)
+                return
+        log.warning("Chrome did not open its DevTools port (attempt %d of %d, exit code %s)",
+                    attempt, attempts, proc.poll())
+        if sys.platform != "darwin":
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            proc.wait()
+    raise ChromeStartError("Chrome did not open its DevTools port")
 
 
 async def minimize(ctx, page):
@@ -166,7 +188,7 @@ async def pick_airport(page, field_id, query, code):
     field = page.locator(f"#{field_id}")
     await field.click()
     await pause(0.3, 0.8)
-    await page.keyboard.press("Meta+A")
+    await page.keyboard.press("ControlOrMeta+A")
     await page.keyboard.press("Backspace")
     await page.keyboard.type(query, delay=random.randint(90, 170))
     option = page.locator(f"a[role=option][id^='{field_id}-item-']").filter(has_text=code).first
@@ -177,7 +199,7 @@ async def pick_airport(page, field_id, query, code):
 
 
 async def current_trip_length(page):
-    text = await page.locator(".calendar-trip-button-prev").locator("xpath=..").inner_text()
+    text = await page.locator(".calendar-trip-button-prev").locator("xpath=..").inner_text(timeout=15000)
     m = re.search(r"(\d+)\s*days?\s*trip", text)
     if not m:
         raise RuntimeError(f"cannot read trip length from {text!r}")
@@ -201,10 +223,58 @@ def combos_from(data, nights):
 
 
 # ---------------------------------------------------------------- one check
+async def save_screenshot(page, attempt):
+    try:
+        log.info("page at failure: %s (title %r)", page.url, await asyncio.wait_for(page.title(), 10))
+        await page.screenshot(path=LOGS / f"failure-{attempt}.png", timeout=10000)
+    except Exception as exc:
+        log.warning("could not save a screenshot: %s", exc)
+
+
 async def run_check():
-    """Return a list of dicts: price, currency, depart, return, nights."""
+    """Return (rows, problem).
+
+    rows: dicts with price, currency, depart, return, nights, cheapest first.
+    problem: the exception that cut the check short, or None. Prices read before it are
+    still in rows. A failed attempt is retried once, but never after a bot-check block.
+    """
+    for old in LOGS.glob("failure-*.png"):
+        old.unlink()
+    captured, problem = {}, None
+    for attempt in (1, 2):
+        try:
+            await read_calendar(captured, attempt)
+            problem = None
+            break
+        except (Blocked, ChromeStartError) as exc:
+            problem = exc
+            break
+        except Exception as exc:
+            problem = exc
+            if attempt == 1:
+                log.warning("attempt 1 failed, reloading and trying once more: %s", exc)
+                await pause(5, 10)
+
+    missing = [n for n in TRIP_LENGTHS if n not in captured]
+    if missing:
+        log.warning("no calendar prices for trip lengths %s", missing)
+    if not captured and problem is None:
+        problem = RuntimeError("no calendar prices captured")
+
+    found = []
+    for nights, data in captured.items():
+        if nights not in TRIP_LENGTHS:
+            continue
+        for price, dep, ret in combos_from(data, nights):
+            found.append({"price": price, "currency": data.get("currency", "?"),
+                          "depart": dep.isoformat(), "return": ret.isoformat(), "nights": nights})
+    return sorted(found, key=lambda r: r["price"]), problem
+
+
+async def read_calendar(captured, attempt):
+    """Go through the search form once, adding {trip length: response} to captured."""
     ensure_chrome()
-    captured, statuses = {}, []
+    statuses = []
 
     async def on_response(resp):
         if "fetch-prices" not in resp.url or resp.request.method != "POST":
@@ -275,23 +345,22 @@ async def run_check():
                     n = new_n
                     await wait_for(n)
                     await pause(1.5, 3.5)
+        except Blocked:
+            await save_screenshot(page, attempt)
+            raise
+        except Exception:
+            await save_screenshot(page, attempt)
+            if 403 in statuses:
+                raise Blocked("calendar prices returned 403")
+            try:
+                title = await asyncio.wait_for(page.title(), 10)
+            except Exception:
+                title = ""
+            if "Invalid Request" in title:
+                raise Blocked("site returned 'Invalid Request'")
+            raise
         finally:
             page.remove_listener("response", on_response)
-
-    missing = [n for n in TRIP_LENGTHS if n not in captured]
-    if missing:
-        log.warning("no calendar prices for trip lengths %s", missing)
-    if not captured:
-        raise RuntimeError("no calendar prices captured")
-
-    found = []
-    for nights, data in captured.items():
-        if nights not in TRIP_LENGTHS:
-            continue
-        for price, dep, ret in combos_from(data, nights):
-            found.append({"price": price, "currency": data.get("currency", "?"),
-                          "depart": dep.isoformat(), "return": ret.isoformat(), "nights": nights})
-    return sorted(found, key=lambda r: r["price"])
 
 
 def record(rows):
@@ -331,12 +400,11 @@ async def main():
     while True:
         status = 0
         try:
-            rows = await run_check()
-            blocked_streak = error_streak = 0
+            rows, problem = await run_check()
             record(rows)
             if rows:
                 log.info("checked %d date pairs; cheapest %s", len(rows), describe(rows[0]))
-            else:
+            elif problem is None:
                 log.warning("calendar had no prices for the date window")
             hits = [r for r in rows if r["currency"] == "GBP" and r["price"] < MAX_PRICE_GBP]
             if rows and rows[0]["currency"] != "GBP":
@@ -355,6 +423,9 @@ async def main():
                            + "\n\nSearch those dates on https://www.etihad.com/en-gb/ to confirm and book."
                            + "\nThe watcher has stopped checking.")
                 return 0
+            if problem:  # any prices read are recorded, but the check still counts as failed
+                raise problem
+            blocked_streak = error_streak = 0
             wait = random.uniform(*CHECK_EVERY_MIN)
         except Blocked as exc:
             wait = BLOCKED_BACKOFF_MIN[min(blocked_streak, len(BLOCKED_BACKOFF_MIN) - 1)]
